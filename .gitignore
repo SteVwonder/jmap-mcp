@@ -2,6 +2,8 @@
 # https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
 #
 # Binaries for programs and plugins
+/jmap-mcp
+/bin/
 *.exe
 *.exe~
 *.dll
@@ -26,9 +28,12 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# env & local secrets
 .env
+.env.*
+*.vault
 
 # Editor/IDE
+.DS_Store
 # .idea/
 # .vscode/
