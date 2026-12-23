@@ -18,15 +18,18 @@ type mockJMAPServer struct {
 	mu                    sync.Mutex
 	token                 string
 	accountID             string
+	isReadOnly            bool
 	mailboxes             []Mailbox
 	emails                map[string]Email
 	threads               map[string]Thread
 	blobs                 map[string][]byte
 	mailboxGetCalls       int
 	blobDownloadCalls     int
+	emailSetCalls         int
 	failMailboxGet        bool
 	ignoreQueryFilter     bool // Simulates a buggy upstream server returning disallowed emails.
 	lastQueryFilterRaw    json.RawMessage
+	lastEmailSetRaw       json.RawMessage
 	lastMethodNamesCalled []string
 }
 
@@ -34,19 +37,24 @@ func newMockJMAPServer(t *testing.T) *mockJMAPServer {
 	t.Helper()
 
 	m := &mockJMAPServer{
-		token:     "test-token",
-		accountID: "acc-1",
-		emails:    make(map[string]Email),
-		threads:   make(map[string]Thread),
-		blobs:     make(map[string][]byte),
+		token:      "test-token",
+		accountID:  "acc-1",
+		isReadOnly: true,
+		emails:     make(map[string]Email),
+		threads:    make(map[string]Thread),
+		blobs:      make(map[string][]byte),
 	}
 
 	strPtr := func(s string) *string { return &s }
 
 	m.mailboxes = []Mailbox{
 		{ID: "mb-inbox", Name: "Inbox", Role: strPtr("inbox"), TotalEmails: 2, UnreadEmails: 1},
+		{ID: "mb-archive", Name: "Archive", Role: strPtr("archive"), TotalEmails: 0, UnreadEmails: 0},
+		{ID: "mb-trash", Name: "Trash", Role: strPtr("trash"), TotalEmails: 0, UnreadEmails: 0},
+		{ID: "mb-junk", Name: "Spam", Role: strPtr("junk"), TotalEmails: 0, UnreadEmails: 0},
 		{ID: "mb-agent", Name: "Agent", TotalEmails: 3, UnreadEmails: 2},
 		{ID: "mb-agent-sub", Name: "SecretSub", ParentID: strPtr("mb-agent"), TotalEmails: 1, UnreadEmails: 1},
+		{ID: "mb-agent-done", Name: "Done", ParentID: strPtr("mb-agent"), TotalEmails: 0, UnreadEmails: 0},
 		{ID: "mb-work", Name: "Work", TotalEmails: 1, UnreadEmails: 0},
 		{ID: "mb-work-receipts", Name: "Receipts", ParentID: strPtr("mb-work"), TotalEmails: 2, UnreadEmails: 1},
 		{ID: "mb-work-receipts-2026", Name: "2026", ParentID: strPtr("mb-work-receipts"), TotalEmails: 1, UnreadEmails: 0},
@@ -235,6 +243,9 @@ func (m *mockJMAPServer) handleSession(w http.ResponseWriter, r *http.Request) {
 	if !m.checkAuth(w, r) {
 		return
 	}
+	m.mu.Lock()
+	readOnly := m.isReadOnly
+	m.mu.Unlock()
 	sess := Session{
 		Capabilities: map[string]json.RawMessage{
 			CapabilityCore: json.RawMessage(`{}`),
@@ -244,7 +255,7 @@ func (m *mockJMAPServer) handleSession(w http.ResponseWriter, r *http.Request) {
 			m.accountID: {
 				Name:       "test@example.com",
 				IsPersonal: true,
-				IsReadOnly: true,
+				IsReadOnly: readOnly,
 				AccountCapabilities: map[string]json.RawMessage{
 					CapabilityMail: json.RawMessage(`{}`),
 				},
@@ -421,6 +432,78 @@ func (m *mockJMAPServer) handleAPI(w http.ResponseWriter, r *http.Request) {
 					AccountID: m.accountID,
 					List:      list,
 					NotFound:  notFound,
+				},
+				CallID: call.CallID,
+			})
+
+		case "Email/set":
+			var sArgs struct {
+				Update map[string]map[string]any `json:"update"`
+			}
+			_ = json.Unmarshal(rawArgs, &sArgs)
+
+			m.mu.Lock()
+			m.emailSetCalls++
+			m.lastEmailSetRaw = append([]byte(nil), rawArgs...)
+			readOnly := m.isReadOnly
+			updated := make(map[string]json.RawMessage)
+			notUpdated := make(map[string]SetError)
+
+			if readOnly {
+				m.mu.Unlock()
+				responses = append(responses, Invocation{
+					Name:   "error",
+					Args:   MethodError{Type: "accountReadOnly", Description: "account is read-only"},
+					CallID: call.CallID,
+				})
+				continue
+			}
+
+			for id, patch := range sArgs.Update {
+				em, ok := m.emails[id]
+				if !ok {
+					notUpdated[id] = SetError{Type: "notFound"}
+					continue
+				}
+				nextMailboxes := make(map[string]bool, len(em.MailboxIDs))
+				for k, v := range em.MailboxIDs {
+					if v {
+						nextMailboxes[k] = true
+					}
+				}
+				invalid := false
+				for ptr, val := range patch {
+					if !strings.HasPrefix(ptr, "mailboxIds/") {
+						invalid = true
+						break
+					}
+					escapedID := strings.TrimPrefix(ptr, "mailboxIds/")
+					mbID := strings.NewReplacer("~1", "/", "~0", "~").Replace(escapedID)
+					if val == nil {
+						delete(nextMailboxes, mbID)
+					} else if b, ok := val.(bool); ok && b {
+						nextMailboxes[mbID] = true
+					} else {
+						invalid = true
+						break
+					}
+				}
+				if invalid || len(nextMailboxes) == 0 {
+					notUpdated[id] = SetError{Type: "invalidProperties"}
+					continue
+				}
+				em.MailboxIDs = nextMailboxes
+				m.emails[id] = em
+				updated[id] = json.RawMessage(`null`)
+			}
+			m.mu.Unlock()
+
+			responses = append(responses, Invocation{
+				Name: "Email/set",
+				Args: EmailSetResponse{
+					AccountID:  m.accountID,
+					Updated:    updated,
+					NotUpdated: notUpdated,
 				},
 				CallID: call.CallID,
 			})

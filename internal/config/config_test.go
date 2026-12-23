@@ -140,6 +140,40 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				"MCP_ENDPOINT_PATH":    "mcp",
 			},
 		},
+		{
+			name: "invalid allow archive bool",
+			env: map[string]string{
+				"JMAP_API_TOKEN":       "tok",
+				"JMAP_ALLOWED_FOLDERS": "Agent",
+				"JMAP_ALLOW_ARCHIVE":   "maybe",
+			},
+		},
+		{
+			name: "archive folder without allow archive",
+			env: map[string]string{
+				"JMAP_API_TOKEN":       "tok",
+				"JMAP_ALLOWED_FOLDERS": "Agent",
+				"JMAP_ARCHIVE_FOLDER":  "Archive",
+			},
+		},
+		{
+			name: "archive folder wildcard",
+			env: map[string]string{
+				"JMAP_API_TOKEN":       "tok",
+				"JMAP_ALLOWED_FOLDERS": "Agent",
+				"JMAP_ALLOW_ARCHIVE":   "true",
+				"JMAP_ARCHIVE_FOLDER":  "Archive/*",
+			},
+		},
+		{
+			name: "archive folder leading slash",
+			env: map[string]string{
+				"JMAP_API_TOKEN":       "tok",
+				"JMAP_ALLOWED_FOLDERS": "Agent",
+				"JMAP_ALLOW_ARCHIVE":   "true",
+				"JMAP_ARCHIVE_FOLDER":  "/Archive",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -148,5 +182,36 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoad_ArchiveOptionsEnvAndFlags(t *testing.T) {
+	cfg, err := Load(nil, envMap(map[string]string{
+		"JMAP_API_TOKEN":       "tok",
+		"JMAP_ALLOWED_FOLDERS": "Agent",
+		"JMAP_ALLOW_ARCHIVE":   "true",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.AllowArchive {
+		t.Fatal("expected AllowArchive=true")
+	}
+	if cfg.ArchiveFolder != "" {
+		t.Fatalf("expected empty ArchiveFolder, got %q", cfg.ArchiveFolder)
+	}
+
+	cfg, err = Load(
+		[]string{"--allow-archive", "--archive-folder=Agent/Done"},
+		envMap(map[string]string{
+			"JMAP_API_TOKEN":       "tok",
+			"JMAP_ALLOWED_FOLDERS": "Agent",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error with archive flags: %v", err)
+	}
+	if !cfg.AllowArchive || cfg.ArchiveFolder != "Agent/Done" {
+		t.Fatalf("unexpected archive config: allow=%v folder=%q", cfg.AllowArchive, cfg.ArchiveFolder)
 	}
 }

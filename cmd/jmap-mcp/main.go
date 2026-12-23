@@ -53,10 +53,11 @@ func run(args []string, getenv func(string) string) error {
 	}))
 
 	client, err := jmap.NewClient(jmap.ClientOptions{
-		SessionURL: cfg.JMAPSessionURL,
-		Token:      cfg.JMAPAPIToken,
-		AccountID:  cfg.JMAPAccountID,
-		Timeout:    cfg.HTTPTimeout,
+		SessionURL:   cfg.JMAPSessionURL,
+		Token:        cfg.JMAPAPIToken,
+		AccountID:    cfg.JMAPAccountID,
+		AllowArchive: cfg.AllowArchive,
+		Timeout:      cfg.HTTPTimeout,
 	})
 	if err != nil {
 		return fmt.Errorf("configure jmap client: %w", err)
@@ -65,6 +66,8 @@ func run(args []string, getenv func(string) string) error {
 	svc, err := jmap.NewService(jmap.ServiceOptions{
 		Client:             client,
 		AllowedFolders:     cfg.AllowedFolders,
+		AllowArchive:       cfg.AllowArchive,
+		ArchiveFolder:      cfg.ArchiveFolder,
 		CacheTTL:           cfg.CacheTTL,
 		MaxAttachmentBytes: cfg.MaxAttachmentBytes,
 	})
@@ -84,20 +87,33 @@ func run(args []string, getenv func(string) string) error {
 		return fmt.Errorf("startup validation failed: %w", err)
 	}
 
-	logger.Info("validated JMAP session and folder allowlist",
+	logAttrs := []any{
 		"version", version,
 		"allowed_folder_count", len(snap.Folders),
+		"archive_enabled", cfg.AllowArchive,
 		"cache_ttl", cfg.CacheTTL.String(),
 		"transport", cfg.Transport,
-	)
+	}
+	if snap.Archive != nil {
+		logAttrs = append(logAttrs, "archive_folder", snap.Archive.Path)
+	}
+	logger.Info("validated JMAP session and folder allowlist", logAttrs...)
+
+	instructions := "Read-only JMAP email server restricted to an explicit folder allowlist. Call list_folders first to discover permitted folder paths."
+	if cfg.AllowArchive {
+		instructions = "Folder-scoped JMAP email server restricted to an explicit folder allowlist, with archive-only support. Call list_folders first to discover permitted folder paths."
+	}
 
 	srv := mcp.NewServer(mcp.ServerOptions{
 		Name:         "jmap-mcp",
 		Version:      version,
-		Instructions: "Read-only JMAP email server restricted to an explicit folder allowlist. Call list_folders first to discover permitted folder paths.",
+		Instructions: instructions,
 		Logger:       logger,
 	})
 	mcp.RegisterMailTools(srv, svc)
+	if cfg.AllowArchive {
+		mcp.RegisterArchiveTool(srv, svc)
+	}
 
 	switch cfg.Transport {
 	case "stdio":

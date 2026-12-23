@@ -27,30 +27,37 @@ const (
 // deliberately uniform so callers cannot probe whether a disallowed ID exists.
 var ErrAccessDenied = errors.New("resource not found or not accessible within allowed folders")
 
-// Service provides strictly folder-scoped, read-only email operations over JMAP.
+// Service provides strictly folder-scoped email operations over JMAP.
+// Read-only by default; narrow archive-only moves can be enabled via ServiceOptions.AllowArchive.
 type Service struct {
 	client             *Client
 	cache              *AllowlistCache
 	maxAttachmentBytes int64
+	allowArchive       bool
 }
 
 // ServiceOptions configures a JMAP Service.
 type ServiceOptions struct {
 	Client             *Client
 	AllowedFolders     []string
+	AllowArchive       bool
+	ArchiveFolder      string
 	CacheTTL           time.Duration
 	MaxAttachmentBytes int64
 }
 
-// NewService creates a new folder-scoped read-only JMAP Service.
+// NewService creates a new folder-scoped JMAP Service.
 func NewService(opts ServiceOptions) (*Service, error) {
 	if opts.Client == nil {
 		return nil, errors.New("jmap client is required")
 	}
+	if opts.AllowArchive && !opts.Client.allowArchive {
+		return nil, errors.New("jmap client must have AllowArchive enabled when ServiceOptions.AllowArchive is true")
+	}
 	if opts.MaxAttachmentBytes <= 0 {
 		return nil, fmt.Errorf("max attachment bytes must be positive, got %d", opts.MaxAttachmentBytes)
 	}
-	cache, err := NewAllowlistCache(opts.Client, opts.AllowedFolders, opts.CacheTTL)
+	cache, err := NewAllowlistCacheWithArchive(opts.Client, opts.AllowedFolders, opts.AllowArchive, opts.ArchiveFolder, opts.CacheTTL)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +65,13 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		client:             opts.Client,
 		cache:              cache,
 		maxAttachmentBytes: opts.MaxAttachmentBytes,
+		allowArchive:       opts.AllowArchive,
 	}, nil
+}
+
+// ArchiveEnabled reports whether opt-in email archival is enabled on this service.
+func (s *Service) ArchiveEnabled() bool {
+	return s.allowArchive
 }
 
 // Initialize eagerly discovers the JMAP session and validates that all configured
@@ -661,6 +674,101 @@ func (s *Service) ReadAttachment(ctx context.Context, params ReadAttachmentParam
 		Size:     int64(len(data)),
 		Encoding: encoding,
 		Content:  content,
+	}, nil
+}
+
+// ArchiveEmailParams configures ArchiveEmail.
+type ArchiveEmailParams struct {
+	EmailID string
+}
+
+// ArchiveResult describes the outcome of archiving an email.
+type ArchiveResult struct {
+	EmailID         string   `json:"emailId"`
+	ArchiveFolder   string   `json:"archiveFolder"`
+	RemovedFrom     []string `json:"removedFrom,omitempty"`
+	Archived        bool     `json:"archived"`
+	AlreadyArchived bool     `json:"alreadyArchived,omitempty"`
+}
+
+// ArchiveEmail verifies that email_id belongs to an allowlisted folder, then
+// moves it out of its allowlisted folder(s) into the resolved archive folder
+// without touching non-allowlisted mailbox memberships, keywords, or destroying
+// the message.
+func (s *Service) ArchiveEmail(ctx context.Context, params ArchiveEmailParams) (*ArchiveResult, error) {
+	if !s.allowArchive {
+		return nil, errors.New("archiving is disabled")
+	}
+
+	emailID := strings.TrimSpace(params.EmailID)
+	if emailID == "" {
+		return nil, errors.New("email_id is required")
+	}
+
+	snap, err := s.cache.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if snap.Archive == nil {
+		return nil, errors.New("archive mailbox is not configured")
+	}
+
+	resp, err := s.client.Call(ctx, Invocation{
+		Name: "Email/get",
+		Args: map[string]any{
+			"accountId":  s.client.AccountID(),
+			"ids":        []string{emailID},
+			"properties": []string{"id", "mailboxIds"},
+		},
+		CallID: "ar0",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var gResp EmailGetResponse
+	if err := decodeMethodResponse(resp, "ar0", "Email/get", &gResp); err != nil {
+		return nil, err
+	}
+	if len(gResp.List) != 1 || gResp.List[0].ID != emailID || !snap.ContainsAny(gResp.List[0].MailboxIDs) {
+		return nil, ErrAccessDenied
+	}
+
+	em := gResp.List[0]
+	archiveID := snap.Archive.Mailbox.ID
+
+	var removeIDs []string
+	var removedPaths []string
+	for id, present := range em.MailboxIDs {
+		if !present || id == archiveID {
+			continue
+		}
+		if af, ok := snap.ByID[id]; ok {
+			removeIDs = append(removeIDs, id)
+			removedPaths = append(removedPaths, af.Path)
+		}
+	}
+	sort.Strings(removeIDs)
+	sort.Strings(removedPaths)
+
+	if len(removeIDs) == 0 && em.MailboxIDs[archiveID] {
+		return &ArchiveResult{
+			EmailID:         emailID,
+			ArchiveFolder:   snap.Archive.Path,
+			Archived:        true,
+			AlreadyArchived: true,
+		}, nil
+	}
+
+	if err := s.client.ArchiveEmail(ctx, emailID, removeIDs, archiveID); err != nil {
+		return nil, err
+	}
+
+	return &ArchiveResult{
+		EmailID:       emailID,
+		ArchiveFolder: snap.Archive.Path,
+		RemovedFrom:   removedPaths,
+		Archived:      true,
 	}, nil
 }
 

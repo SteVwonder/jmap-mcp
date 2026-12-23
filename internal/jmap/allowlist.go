@@ -27,6 +27,10 @@ type AllowlistSnapshot struct {
 	ByPath map[string]AllowedFolder
 	// SortedIDs is a deterministic slice of allowed mailbox IDs.
 	SortedIDs []string
+	// Archive is the resolved archive destination mailbox when archival is enabled.
+	// It is intentionally NOT added to Folders/ByID/ByPath/SortedIDs unless also
+	// explicitly configured in JMAP_ALLOWED_FOLDERS.
+	Archive *AllowedFolder
 	// FetchedAt is when this snapshot was refreshed.
 	FetchedAt time.Time
 }
@@ -78,6 +82,8 @@ type MailboxFetcher interface {
 type AllowlistCache struct {
 	fetcher        MailboxFetcher
 	allowedFolders []string
+	allowArchive   bool
+	archiveFolder  string
 	ttl            time.Duration
 	now            func() time.Time
 
@@ -87,6 +93,12 @@ type AllowlistCache struct {
 
 // NewAllowlistCache creates a new AllowlistCache.
 func NewAllowlistCache(fetcher MailboxFetcher, allowedFolders []string, ttl time.Duration) (*AllowlistCache, error) {
+	return NewAllowlistCacheWithArchive(fetcher, allowedFolders, false, "", ttl)
+}
+
+// NewAllowlistCacheWithArchive creates an AllowlistCache that also validates and
+// resolves an archive destination mailbox when allowArchive is true.
+func NewAllowlistCacheWithArchive(fetcher MailboxFetcher, allowedFolders []string, allowArchive bool, archiveFolder string, ttl time.Duration) (*AllowlistCache, error) {
 	if fetcher == nil {
 		return nil, errors.New("mailbox fetcher is required")
 	}
@@ -96,11 +108,17 @@ func NewAllowlistCache(fetcher MailboxFetcher, allowedFolders []string, ttl time
 	if ttl <= 0 {
 		return nil, fmt.Errorf("cache TTL must be positive, got %s", ttl)
 	}
+	archiveFolder = strings.TrimSpace(archiveFolder)
+	if archiveFolder != "" && !allowArchive {
+		return nil, errors.New("archive folder cannot be set when archiving is disabled")
+	}
 	copied := make([]string, len(allowedFolders))
 	copy(copied, allowedFolders)
 	return &AllowlistCache{
 		fetcher:        fetcher,
 		allowedFolders: copied,
+		allowArchive:   allowArchive,
+		archiveFolder:  archiveFolder,
 		ttl:            ttl,
 		now:            time.Now,
 	}, nil
@@ -148,7 +166,7 @@ func (c *AllowlistCache) refreshLocked(ctx context.Context) (*AllowlistSnapshot,
 		return nil, fmt.Errorf("refresh mailbox allowlist: %w", err)
 	}
 
-	snap, err := ResolveAllowlist(mailboxes, c.allowedFolders, c.now())
+	snap, err := ResolveAllowlistWithArchive(mailboxes, c.allowedFolders, c.allowArchive, c.archiveFolder, c.now())
 	if err != nil {
 		c.snapshot = nil // Fail closed: invalidate stale mappings if folders disappeared or renamed.
 		return nil, err
@@ -163,6 +181,14 @@ func (c *AllowlistCache) refreshLocked(ctx context.Context) (*AllowlistSnapshot,
 // does not exist, if a mailbox hierarchy contains a cycle, or if an allowed path
 // is ambiguous.
 func ResolveAllowlist(mailboxes []Mailbox, allowedFolders []string, fetchedAt time.Time) (*AllowlistSnapshot, error) {
+	return ResolveAllowlistWithArchive(mailboxes, allowedFolders, false, "", fetchedAt)
+}
+
+// ResolveAllowlistWithArchive resolves the configured folder allowlist and, when
+// allowArchive is true, resolves the archive destination mailbox (either by exact
+// archiveFolder path or by JMAP role "archive"). Archive targets with destructive
+// roles ("trash" or "junk") are rejected.
+func ResolveAllowlistWithArchive(mailboxes []Mailbox, allowedFolders []string, allowArchive bool, archiveFolder string, fetchedAt time.Time) (*AllowlistSnapshot, error) {
 	byID := make(map[string]Mailbox, len(mailboxes))
 	for _, mb := range mailboxes {
 		if strings.TrimSpace(mb.ID) == "" {
@@ -172,6 +198,7 @@ func ResolveAllowlist(mailboxes []Mailbox, allowedFolders []string, fetchedAt ti
 	}
 
 	pathToMailboxes := make(map[string][]Mailbox, len(mailboxes))
+	idToPath := make(map[string]string, len(mailboxes))
 	for _, mb := range mailboxes {
 		if strings.TrimSpace(mb.ID) == "" {
 			continue
@@ -181,6 +208,7 @@ func ResolveAllowlist(mailboxes []Mailbox, allowedFolders []string, fetchedAt ti
 			return nil, err
 		}
 		pathToMailboxes[path] = append(pathToMailboxes[path], mb)
+		idToPath[mb.ID] = path
 	}
 
 	snap := &AllowlistSnapshot{
@@ -215,8 +243,62 @@ func ResolveAllowlist(mailboxes []Mailbox, allowedFolders []string, fetchedAt ti
 		return nil, fmt.Errorf("configured allowed folder(s) not found: %s", strings.Join(missing, ", "))
 	}
 
+	if allowArchive {
+		archive, err := resolveArchiveMailbox(mailboxes, pathToMailboxes, idToPath, strings.TrimSpace(archiveFolder))
+		if err != nil {
+			return nil, err
+		}
+		snap.Archive = archive
+	}
+
 	sort.Strings(snap.SortedIDs)
 	return snap, nil
+}
+
+func resolveArchiveMailbox(mailboxes []Mailbox, pathToMailboxes map[string][]Mailbox, idToPath map[string]string, archiveFolder string) (*AllowedFolder, error) {
+	var target AllowedFolder
+	if archiveFolder != "" {
+		matches := pathToMailboxes[archiveFolder]
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("configured archive folder %q not found", archiveFolder)
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("ambiguous archive folder path %q matched %d mailboxes", archiveFolder, len(matches))
+		}
+		target = AllowedFolder{
+			Path:    archiveFolder,
+			Mailbox: matches[0],
+		}
+	} else {
+		var matches []Mailbox
+		for _, mb := range mailboxes {
+			if strings.TrimSpace(mb.ID) == "" || mb.Role == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(*mb.Role), "archive") {
+				matches = append(matches, mb)
+			}
+		}
+		if len(matches) == 0 {
+			return nil, errors.New(`no mailbox with JMAP role "archive" found; set JMAP_ARCHIVE_FOLDER explicitly`)
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf(`multiple mailboxes (%d) with JMAP role "archive" found; set JMAP_ARCHIVE_FOLDER explicitly`, len(matches))
+		}
+		target = AllowedFolder{
+			Path:    idToPath[matches[0].ID],
+			Mailbox: matches[0],
+		}
+	}
+
+	if target.Mailbox.Role != nil {
+		role := strings.ToLower(strings.TrimSpace(*target.Mailbox.Role))
+		if role == "trash" || role == "junk" {
+			return nil, fmt.Errorf("archive folder %q cannot target mailbox with role %q", target.Path, role)
+		}
+	}
+
+	return &target, nil
 }
 
 func buildMailboxPath(id string, byID map[string]Mailbox) (string, error) {

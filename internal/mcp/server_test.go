@@ -295,3 +295,123 @@ func TestServeStdio_HandlesMultipleLinesAndNotifications(t *testing.T) {
 		t.Fatalf("unexpected stdio output:\n%s", out.String())
 	}
 }
+
+type stubArchiveService struct {
+	stubMailService
+	archiveRes  *jmap.ArchiveResult
+	lastArchive jmap.ArchiveEmailParams
+}
+
+func (s *stubArchiveService) ArchiveEmail(_ context.Context, params jmap.ArchiveEmailParams) (*jmap.ArchiveResult, error) {
+	s.lastArchive = params
+	return s.archiveRes, s.err
+}
+
+func TestArchiveTool_OptInValidationAndExecution(t *testing.T) {
+	stub := &stubArchiveService{
+		archiveRes: &jmap.ArchiveResult{
+			EmailID:       "e-agent-1",
+			ArchiveFolder: "Archive",
+			RemovedFrom:   []string{"Agent"},
+			Archived:      true,
+		},
+	}
+	srv := NewServer(ServerOptions{Name: "jmap-mcp", Version: "test"})
+	RegisterMailTools(srv, stub)
+	RegisterArchiveTool(srv, stub)
+
+	// tools/list includes archive_email with expected non-destructive annotations.
+	listPayload, ok := srv.HandlePayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if !ok {
+		t.Fatal("expected tools/list response")
+	}
+	var listResp struct {
+		Result ListToolsResult `json:"result"`
+	}
+	if err := json.Unmarshal(listPayload, &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 6 {
+		t.Fatalf("got %d tools, want 6", len(listResp.Result.Tools))
+	}
+	archTool := listResp.Result.Tools[5]
+	if archTool.Name != "archive_email" {
+		t.Fatalf("tool[5] = %q, want archive_email", archTool.Name)
+	}
+	if archTool.Annotations == nil || archTool.Annotations.ReadOnlyHint == nil || *archTool.Annotations.ReadOnlyHint {
+		t.Fatalf("expected archive_email readOnlyHint=false, got %#v", archTool.Annotations)
+	}
+	if archTool.Annotations.DestructiveHint == nil || *archTool.Annotations.DestructiveHint {
+		t.Fatalf("expected archive_email destructiveHint=false, got %#v", archTool.Annotations)
+	}
+	if archTool.Annotations.IdempotentHint == nil || !*archTool.Annotations.IdempotentHint {
+		t.Fatalf("expected archive_email idempotentHint=true, got %#v", archTool.Annotations)
+	}
+
+	// Valid archive_email call succeeds.
+	callPayload, _ := srv.HandlePayload(context.Background(), []byte(`{
+		"jsonrpc":"2.0",
+		"id":2,
+		"method":"tools/call",
+		"params":{"name":"archive_email","arguments":{"email_id":"e-agent-1"}}
+	}`))
+	var callResp struct {
+		Result CallToolResult `json:"result"`
+		Error  *RPCError      `json:"error"`
+	}
+	if err := json.Unmarshal(callPayload, &callResp); err != nil {
+		t.Fatalf("unmarshal archive_email response: %v", err)
+	}
+	if callResp.Error != nil || callResp.Result.IsError {
+		t.Fatalf("unexpected error response: %s", string(callPayload))
+	}
+	if stub.lastArchive.EmailID != "e-agent-1" {
+		t.Fatalf("got EmailID %q, want e-agent-1", stub.lastArchive.EmailID)
+	}
+	if len(callResp.Result.Content) != 1 || !strings.Contains(callResp.Result.Content[0].Text, `"archiveFolder": "Archive"`) {
+		t.Fatalf("unexpected archive result content: %#v", callResp.Result.Content)
+	}
+
+	// Injected fields (destination folder, mailboxIds, destroy, keywords) must fail with -32602.
+	for _, badArgs := range []string{
+		`{"email_id":"e-agent-1","folder":"Trash"}`,
+		`{"email_id":"e-agent-1","mailboxIds":{"mb-trash":true}}`,
+		`{"email_id":"e-agent-1","destroy":["e-agent-1"]}`,
+		`{"email_id":"e-agent-1","keywords":{"$seen":true}}`,
+		`{"email_id":""}`,
+		`{}`,
+	} {
+		payload, _ := srv.HandlePayload(context.Background(), []byte(`{
+			"jsonrpc":"2.0",
+			"id":3,
+			"method":"tools/call",
+			"params":{"name":"archive_email","arguments":`+badArgs+`}
+		}`))
+		var resp RPCResponse
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("args %s: expected CodeInvalidParams (-32602), got %s", badArgs, string(payload))
+		}
+	}
+
+	// Access denied returns tool-level isError=true.
+	stub.err = jmap.ErrAccessDenied
+	errPayload, _ := srv.HandlePayload(context.Background(), []byte(`{
+		"jsonrpc":"2.0",
+		"id":4,
+		"method":"tools/call",
+		"params":{"name":"archive_email","arguments":{"email_id":"e-private-1"}}
+	}`))
+	var errResp struct {
+		Result CallToolResult `json:"result"`
+		Error  *RPCError      `json:"error"`
+	}
+	if err := json.Unmarshal(errPayload, &errResp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if errResp.Error != nil || !errResp.Result.IsError {
+		t.Fatalf("expected tool-level isError=true, got %s", string(errPayload))
+	}
+}

@@ -222,3 +222,18 @@ type ThreadGetResponse struct {
 	List      []Thread `json:"list"`
 	NotFound  []string `json:"notFound"`
 }
+
+// SetError represents a JMAP SetError object (RFC 8620 Section 5.3).
+type SetError struct {
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
+}
+
+// EmailSetResponse represents an Email/set response (RFC 8621 Section 4.6).
+type EmailSetResponse struct {
+	AccountID  string                     `json:"accountId"`
+	OldState   string                     `json:"oldState,omitempty"`
+	NewState   string                     `json:"newState,omitempty"`
+	Updated    map[string]json.RawMessage `json:"updated,omitempty"`
+	NotUpdated map[string]SetError        `json:"notUpdated,omitempty"`
+}
