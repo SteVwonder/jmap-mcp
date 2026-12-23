@@ -29,6 +29,8 @@ type Config struct {
 	JMAPSessionURL     string
 	JMAPAccountID      string
 	AllowedFolders     []string
+	AllowArchive       bool
+	ArchiveFolder      string
 	CacheTTL           time.Duration
 	HTTPTimeout        time.Duration
 	MaxAttachmentBytes int64
@@ -47,6 +49,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		JMAPAPIToken:       strings.TrimSpace(firstNonEmpty(getenv("JMAP_API_TOKEN"), getenv("FASTMAIL_API_TOKEN"))),
 		JMAPSessionURL:     strings.TrimSpace(firstNonEmpty(getenv("JMAP_SESSION_URL"), DefaultSessionURL)),
 		JMAPAccountID:      strings.TrimSpace(getenv("JMAP_ACCOUNT_ID")),
+		ArchiveFolder:      strings.TrimSpace(getenv("JMAP_ARCHIVE_FOLDER")),
 		CacheTTL:           DefaultCacheTTL,
 		HTTPTimeout:        DefaultHTTPTimeout,
 		MaxAttachmentBytes: DefaultMaxAttachmentBytes,
@@ -54,6 +57,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		ListenAddr:         strings.TrimSpace(firstNonEmpty(getenv("MCP_LISTEN_ADDR"), DefaultListenAddr)),
 		EndpointPath:       strings.TrimSpace(firstNonEmpty(getenv("MCP_ENDPOINT_PATH"), DefaultEndpointPath)),
 		AuthToken:          strings.TrimSpace(getenv("MCP_AUTH_TOKEN")),
+	}
+
+	if v := strings.TrimSpace(getenv("JMAP_ALLOW_ARCHIVE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid JMAP_ALLOW_ARCHIVE %q: %w", v, err)
+		}
+		cfg.AllowArchive = b
 	}
 
 	if v := strings.TrimSpace(getenv("JMAP_CACHE_TTL")); v != "" {
@@ -92,6 +103,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.JMAPSessionURL, "jmap-session-url", cfg.JMAPSessionURL, "JMAP session URL")
 	fs.StringVar(&cfg.JMAPAccountID, "jmap-account-id", cfg.JMAPAccountID, "JMAP account ID override")
 	fs.StringVar(&rawFolders, "allowed-folders", rawFolders, "Comma-separated exact folder paths")
+	fs.BoolVar(&cfg.AllowArchive, "allow-archive", cfg.AllowArchive, "Enable opt-in archive_email tool (requires read-write Mail JMAP token)")
+	fs.StringVar(&cfg.ArchiveFolder, "archive-folder", cfg.ArchiveFolder, "Optional exact folder path for archive destination (defaults to JMAP role \"archive\")")
 	fs.DurationVar(&cfg.CacheTTL, "cache-ttl", cfg.CacheTTL, "Mailbox allowlist cache TTL")
 	fs.DurationVar(&cfg.HTTPTimeout, "http-timeout", cfg.HTTPTimeout, "Upstream JMAP HTTP timeout")
 	fs.Int64Var(&cfg.MaxAttachmentBytes, "max-attachment-bytes", cfg.MaxAttachmentBytes, "Maximum attachment download size in bytes")
@@ -104,6 +117,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 	cfg.JMAPSessionURL = strings.TrimSpace(cfg.JMAPSessionURL)
 	cfg.JMAPAccountID = strings.TrimSpace(cfg.JMAPAccountID)
+	cfg.ArchiveFolder = strings.TrimSpace(cfg.ArchiveFolder)
 	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
 	cfg.EndpointPath = strings.TrimSpace(cfg.EndpointPath)
 
@@ -140,16 +154,8 @@ func ParseAllowedFolders(raw string) ([]string, error) {
 		if folder == "" {
 			return nil, errors.New("JMAP_ALLOWED_FOLDERS contains an empty entry")
 		}
-		if strings.ContainsAny(folder, "*?") {
-			return nil, fmt.Errorf("folder path %q contains wildcard characters; only exact folder paths are supported", folder)
-		}
-		if strings.HasPrefix(folder, "/") || strings.HasSuffix(folder, "/") {
-			return nil, fmt.Errorf("folder path %q must not have a leading or trailing slash", folder)
-		}
-		for _, seg := range strings.Split(folder, "/") {
-			if strings.TrimSpace(seg) == "" {
-				return nil, fmt.Errorf("folder path %q contains an empty path segment", folder)
-			}
+		if err := validateFolderPath(folder); err != nil {
+			return nil, err
 		}
 		if _, dup := seen[folder]; dup {
 			continue
@@ -162,6 +168,21 @@ func ParseAllowedFolders(raw string) ([]string, error) {
 		return nil, errors.New("JMAP_ALLOWED_FOLDERS must contain at least one folder path")
 	}
 	return folders, nil
+}
+
+func validateFolderPath(folder string) error {
+	if strings.ContainsAny(folder, "*?") {
+		return fmt.Errorf("folder path %q contains wildcard characters; only exact folder paths are supported", folder)
+	}
+	if strings.HasPrefix(folder, "/") || strings.HasSuffix(folder, "/") {
+		return fmt.Errorf("folder path %q must not have a leading or trailing slash", folder)
+	}
+	for _, seg := range strings.Split(folder, "/") {
+		if strings.TrimSpace(seg) == "" {
+			return fmt.Errorf("folder path %q contains an empty path segment", folder)
+		}
+	}
+	return nil
 }
 
 // Validate checks that all configuration values are safe and well-formed.
@@ -177,6 +198,15 @@ func (c Config) Validate() error {
 
 	if len(c.AllowedFolders) == 0 {
 		return errors.New("JMAP_ALLOWED_FOLDERS must contain at least one folder path")
+	}
+
+	if c.ArchiveFolder != "" {
+		if !c.AllowArchive {
+			return errors.New("JMAP_ARCHIVE_FOLDER requires JMAP_ALLOW_ARCHIVE=true")
+		}
+		if err := validateFolderPath(c.ArchiveFolder); err != nil {
+			return fmt.Errorf("invalid JMAP_ARCHIVE_FOLDER: %w", err)
+		}
 	}
 
 	if c.CacheTTL <= 0 {

@@ -19,6 +19,11 @@ type MailService interface {
 	ReadAttachment(ctx context.Context, params jmap.ReadAttachmentParams) (*jmap.AttachmentContent, error)
 }
 
+// ArchiveMailService defines the opt-in archive-only operation exposed when archival is enabled.
+type ArchiveMailService interface {
+	ArchiveEmail(ctx context.Context, params jmap.ArchiveEmailParams) (*jmap.ArchiveResult, error)
+}
+
 func readOnlyAnnotations(title string) *ToolAnnotations {
 	return &ToolAnnotations{
 		Title:           title,
@@ -291,6 +296,51 @@ func RegisterMailTools(srv *Server, mail MailService) {
 			return nil, err
 		}
 		return jsonToolResult(att)
+	})
+}
+
+// RegisterArchiveTool registers the opt-in archive_email tool on srv.
+// It only permits moving allowlisted emails to the server-configured Archive
+// folder and never exposes delete, arbitrary move, or flag modification.
+func RegisterArchiveTool(srv *Server, mail ArchiveMailService) {
+	srv.RegisterTool(Tool{
+		Name:        "archive_email",
+		Description: "Archive an email by moving it out of its allowed folder(s) into the server-configured Archive folder. Rejected if the email is not in an allowed folder. Does not delete emails or modify keywords/flags.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"email_id": map[string]any{
+					"type":        "string",
+					"description": "The JMAP email ID to archive (must belong to an allowed folder).",
+				},
+			},
+			"required":             []string{"email_id"},
+			"additionalProperties": false,
+		},
+		Annotations: &ToolAnnotations{
+			Title:           "Archive Email",
+			ReadOnlyHint:    boolPtr(false),
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  boolPtr(true),
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, func(ctx context.Context, rawArgs json.RawMessage) (*CallToolResult, error) {
+		var args struct {
+			EmailID string `json:"email_id"`
+		}
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return nil, InvalidParamsError{Err: err}
+		}
+		if args.EmailID == "" {
+			return nil, InvalidParamsError{Err: fmt.Errorf("email_id is required")}
+		}
+		res, err := mail.ArchiveEmail(ctx, jmap.ArchiveEmailParams{
+			EmailID: args.EmailID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return jsonToolResult(res)
 	})
 }
 

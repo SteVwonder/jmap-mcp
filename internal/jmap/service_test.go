@@ -462,3 +462,326 @@ func TestResolveAllowlist_CycleDetection(t *testing.T) {
 		t.Fatalf("expected cycle detection error, got: %v", err)
 	}
 }
+
+func newArchiveTestService(t *testing.T, mock *mockJMAPServer, folders []string, archiveFolder string) *Service {
+	t.Helper()
+	mock.mu.Lock()
+	mock.isReadOnly = false
+	mock.mu.Unlock()
+
+	client, err := NewClient(ClientOptions{
+		SessionURL:   mock.sessionURL(),
+		Token:        mock.token,
+		AllowArchive: true,
+		Timeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	svc, err := NewService(ServiceOptions{
+		Client:             client,
+		AllowedFolders:     folders,
+		AllowArchive:       true,
+		ArchiveFolder:      archiveFolder,
+		CacheTTL:           time.Minute,
+		MaxAttachmentBytes: 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, err := svc.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	return svc
+}
+
+func TestArchiveEmail_DisabledByDefaultAndCallStillBlocksWrites(t *testing.T) {
+	mock := newMockJMAPServer(t)
+	svc := newTestService(t, mock, []string{"Agent"}, time.Minute, 1024)
+
+	if svc.ArchiveEnabled() {
+		t.Fatal("expected ArchiveEnabled()=false by default")
+	}
+	if _, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-agent-1"}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected archive disabled error, got %v", err)
+	}
+	if err := svc.client.ArchiveEmail(context.Background(), "e-agent-1", []string{"mb-agent"}, "mb-archive"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected client archive disabled error, got %v", err)
+	}
+
+	// Even with AllowArchive=true, generic Client.Call MUST still reject Email/set and other write methods.
+	archSvc := newArchiveTestService(t, mock, []string{"Agent"}, "")
+	for _, writeMethod := range []string{"Email/set", "EmailSubmission/set", "Mailbox/set"} {
+		_, err := archSvc.client.Call(context.Background(), Invocation{
+			Name:   writeMethod,
+			Args:   map[string]any{"accountId": archSvc.client.AccountID()},
+			CallID: "w0",
+		})
+		if err == nil || !strings.Contains(err.Error(), "disallowed JMAP method") {
+			t.Fatalf("expected Client.Call to still block %s even when AllowArchive=true, got: %v", writeMethod, err)
+		}
+	}
+
+	mock.mu.Lock()
+	calls := mock.emailSetCalls
+	mock.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 Email/set calls, got %d", calls)
+	}
+}
+
+func TestArchiveEmail_StartupValidation(t *testing.T) {
+	t.Run("fails fast on read-only account", func(t *testing.T) {
+		mock := newMockJMAPServer(t) // isReadOnly defaults to true
+		client, err := NewClient(ClientOptions{
+			SessionURL:   mock.sessionURL(),
+			Token:        mock.token,
+			AllowArchive: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		svc, err := NewService(ServiceOptions{
+			Client:             client,
+			AllowedFolders:     []string{"Agent"},
+			AllowArchive:       true,
+			CacheTTL:           time.Minute,
+			MaxAttachmentBytes: 1024,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if _, err := svc.Initialize(context.Background()); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("expected read-only account startup error, got: %v", err)
+		}
+	})
+
+	t.Run("fails fast when no archive role mailbox exists", func(t *testing.T) {
+		mock := newMockJMAPServer(t)
+		mock.mu.Lock()
+		mock.isReadOnly = false
+		filtered := mock.mailboxes[:0]
+		for _, mb := range mock.mailboxes {
+			if mb.ID != "mb-archive" {
+				filtered = append(filtered, mb)
+			}
+		}
+		mock.mailboxes = filtered
+		mock.mu.Unlock()
+
+		client, _ := NewClient(ClientOptions{SessionURL: mock.sessionURL(), Token: mock.token, AllowArchive: true})
+		svc, _ := NewService(ServiceOptions{
+			Client:             client,
+			AllowedFolders:     []string{"Agent"},
+			AllowArchive:       true,
+			CacheTTL:           time.Minute,
+			MaxAttachmentBytes: 1024,
+		})
+		if _, err := svc.Initialize(context.Background()); err == nil || !strings.Contains(err.Error(), `role "archive"`) {
+			t.Fatalf("expected missing archive role error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects trash and junk roles as archive destination", func(t *testing.T) {
+		for _, badFolder := range []string{"Trash", "Spam"} {
+			mock := newMockJMAPServer(t)
+			mock.mu.Lock()
+			mock.isReadOnly = false
+			mock.mu.Unlock()
+
+			client, _ := NewClient(ClientOptions{SessionURL: mock.sessionURL(), Token: mock.token, AllowArchive: true})
+			svc, _ := NewService(ServiceOptions{
+				Client:             client,
+				AllowedFolders:     []string{"Agent"},
+				AllowArchive:       true,
+				ArchiveFolder:      badFolder,
+				CacheTTL:           time.Minute,
+				MaxAttachmentBytes: 1024,
+			})
+			if _, err := svc.Initialize(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot target mailbox with role") {
+				t.Fatalf("archive folder %q: expected disallowed role error, got: %v", badFolder, err)
+			}
+		}
+	})
+
+	t.Run("fails fast on missing explicit archive folder", func(t *testing.T) {
+		mock := newMockJMAPServer(t)
+		mock.mu.Lock()
+		mock.isReadOnly = false
+		mock.mu.Unlock()
+
+		client, _ := NewClient(ClientOptions{SessionURL: mock.sessionURL(), Token: mock.token, AllowArchive: true})
+		svc, _ := NewService(ServiceOptions{
+			Client:             client,
+			AllowedFolders:     []string{"Agent"},
+			AllowArchive:       true,
+			ArchiveFolder:      "DoesNotExist",
+			CacheTTL:           time.Minute,
+			MaxAttachmentBytes: 1024,
+		})
+		if _, err := svc.Initialize(context.Background()); err == nil || !strings.Contains(err.Error(), "DoesNotExist") {
+			t.Fatalf("expected missing archive folder error, got: %v", err)
+		}
+	})
+}
+
+func TestArchiveEmail_MovesOnlyAllowlistedFoldersAndPreservesNonAllowedAndKeywords(t *testing.T) {
+	mock := newMockJMAPServer(t)
+	svc := newArchiveTestService(t, mock, []string{"Agent"}, "")
+
+	// Enabling archival must NOT expose Archive in list_folders or search_email.
+	folders, err := svc.ListFolders(context.Background())
+	if err != nil {
+		t.Fatalf("ListFolders: %v", err)
+	}
+	if len(folders) != 1 || folders[0].Path != "Agent" {
+		t.Fatalf("expected only [Agent] in ListFolders, got %#v", folders)
+	}
+	if _, err := svc.SearchEmails(context.Background(), SearchParams{Folder: "Archive"}); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("expected SearchEmails(Archive) to fail with ErrAccessDenied, got %v", err)
+	}
+
+	// Archive single-folder allowed email e-agent-1.
+	res, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-agent-1"})
+	if err != nil {
+		t.Fatalf("ArchiveEmail(e-agent-1): %v", err)
+	}
+	if !res.Archived || res.AlreadyArchived || res.ArchiveFolder != "Archive" {
+		t.Fatalf("unexpected archive result: %#v", res)
+	}
+	if len(res.RemovedFrom) != 1 || res.RemovedFrom[0] != "Agent" {
+		t.Fatalf("expected RemovedFrom=[Agent], got %#v", res.RemovedFrom)
+	}
+
+	// Verify exact JMAP Email/set payload: ONLY accountId + update with mailboxIds patches;
+	// NO create, NO destroy, NO keywords.
+	mock.mu.Lock()
+	rawSet := string(mock.lastEmailSetRaw)
+	em1 := mock.emails["e-agent-1"]
+	mock.mu.Unlock()
+
+	var setArgs map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawSet), &setArgs); err != nil {
+		t.Fatalf("unmarshal recorded Email/set args: %v", err)
+	}
+	if _, hasCreate := setArgs["create"]; hasCreate {
+		t.Fatalf("Email/set unexpectedly contained create: %s", rawSet)
+	}
+	if _, hasDestroy := setArgs["destroy"]; hasDestroy {
+		t.Fatalf("Email/set unexpectedly contained destroy: %s", rawSet)
+	}
+	var updates map[string]map[string]any
+	if err := json.Unmarshal(setArgs["update"], &updates); err != nil {
+		t.Fatalf("unmarshal update map: %v", err)
+	}
+	patch := updates["e-agent-1"]
+	if len(patch) != 2 || patch["mailboxIds/mb-agent"] != nil || patch["mailboxIds/mb-archive"] != true {
+		t.Fatalf("unexpected Email/set patch: %#v (raw: %s)", patch, rawSet)
+	}
+	if em1.MailboxIDs["mb-agent"] || !em1.MailboxIDs["mb-archive"] {
+		t.Fatalf("expected e-agent-1 in mb-archive only, got %#v", em1.MailboxIDs)
+	}
+
+	// Once archived (and Archive is not in allowed folders), e-agent-1 is no longer accessible.
+	if _, err := svc.ReadEmail(context.Background(), ReadEmailParams{EmailID: "e-agent-1"}); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("expected ReadEmail(e-agent-1) after archive to return ErrAccessDenied, got %v", err)
+	}
+
+	// Archive multi-folder email (Agent + Private): removes Agent, adds Archive, preserves Private and $seen keyword!
+	multiRes, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-agent-multi"})
+	if err != nil {
+		t.Fatalf("ArchiveEmail(e-agent-multi): %v", err)
+	}
+	if len(multiRes.RemovedFrom) != 1 || multiRes.RemovedFrom[0] != "Agent" {
+		t.Fatalf("expected RemovedFrom=[Agent] without leaking Private, got %#v", multiRes.RemovedFrom)
+	}
+	mock.mu.Lock()
+	emMulti := mock.emails["e-agent-multi"]
+	mock.mu.Unlock()
+	if emMulti.MailboxIDs["mb-agent"] || !emMulti.MailboxIDs["mb-archive"] || !emMulti.MailboxIDs["mb-private"] {
+		t.Fatalf("expected multi-folder email in {mb-archive, mb-private}, got %#v", emMulti.MailboxIDs)
+	}
+	if !emMulti.Keywords["$seen"] {
+		t.Fatalf("expected $seen keyword preserved, got %#v", emMulti.Keywords)
+	}
+}
+
+func TestArchiveEmail_BlocksDisallowedIDsAndSupportsCustomFolderAndIdempotency(t *testing.T) {
+	mock := newMockJMAPServer(t)
+	svc := newArchiveTestService(t, mock, []string{"Agent", "Agent/Done"}, "Agent/Done")
+
+	// Disallowed emails (Private, nested SecretSub, Work/Receipts, nonexistent) MUST fail closed with 0 Email/set calls.
+	for _, blockedID := range []string{"e-private-1", "e-agent-sub-1", "e-receipt-1", "e-does-not-exist"} {
+		if _, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: blockedID}); !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("ArchiveEmail(%q): expected ErrAccessDenied, got %v", blockedID, err)
+		}
+	}
+	mock.mu.Lock()
+	if mock.emailSetCalls != 0 {
+		t.Fatalf("expected 0 Email/set calls for blocked IDs, got %d", mock.emailSetCalls)
+	}
+	mock.mu.Unlock()
+
+	// Archive into custom folder Agent/Done (which is also in AllowedFolders).
+	res, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-agent-1"})
+	if err != nil {
+		t.Fatalf("ArchiveEmail(e-agent-1): %v", err)
+	}
+	if !res.Archived || res.AlreadyArchived || res.ArchiveFolder != "Agent/Done" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+
+	// Archiving again is an idempotent no-op (0 additional Email/set calls).
+	mock.mu.Lock()
+	callsBefore := mock.emailSetCalls
+	mock.mu.Unlock()
+
+	res2, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-agent-1"})
+	if err != nil {
+		t.Fatalf("second ArchiveEmail(e-agent-1): %v", err)
+	}
+	if !res2.Archived || !res2.AlreadyArchived {
+		t.Fatalf("expected AlreadyArchived=true, got %#v", res2)
+	}
+	mock.mu.Lock()
+	callsAfter := mock.emailSetCalls
+	mock.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("expected 0 Email/set calls on idempotent archive, got %d", callsAfter-callsBefore)
+	}
+}
+
+func TestArchiveEmail_EscapesJSONPointerMailboxIDs(t *testing.T) {
+	mock := newMockJMAPServer(t)
+	roleArchive := "archive"
+	mock.mu.Lock()
+	mock.mailboxes = []Mailbox{
+		{ID: "src/1~a", Name: "Agent"},
+		{ID: "dst/2~b", Name: "Archive", Role: &roleArchive},
+	}
+	mock.emails["e-special"] = Email{
+		ID:         "e-special",
+		ThreadID:   "t-special",
+		MailboxIDs: map[string]bool{"src/1~a": true},
+		ReceivedAt: "2026-03-01T10:00:00Z",
+		Subject:    "Special IDs",
+	}
+	mock.mu.Unlock()
+
+	svc := newArchiveTestService(t, mock, []string{"Agent"}, "")
+	if _, err := svc.ArchiveEmail(context.Background(), ArchiveEmailParams{EmailID: "e-special"}); err != nil {
+		t.Fatalf("ArchiveEmail(e-special): %v", err)
+	}
+
+	mock.mu.Lock()
+	rawSet := string(mock.lastEmailSetRaw)
+	em := mock.emails["e-special"]
+	mock.mu.Unlock()
+
+	if !strings.Contains(rawSet, `"mailboxIds/src~11~0a":null`) || !strings.Contains(rawSet, `"mailboxIds/dst~12~0b":true`) {
+		t.Fatalf("expected escaped JSON pointer keys in Email/set, got: %s", rawSet)
+	}
+	if em.MailboxIDs["src/1~a"] || !em.MailboxIDs["dst/2~b"] {
+		t.Fatalf("expected e-special moved to dst/2~b, got %#v", em.MailboxIDs)
+	}
+}

@@ -27,24 +27,29 @@ var allowedReadOnlyMethods = map[string]struct{}{
 	"Thread/get":  {},
 }
 
-// Client is a minimal, read-only JMAP RFC 8620/8621 HTTP client.
+// Client is a minimal JMAP RFC 8620/8621 HTTP client.
+// General method calls via Call are strictly restricted to read-only methods;
+// narrow mailbox-only archiving via ArchiveEmail is opt-in via ClientOptions.AllowArchive.
 type Client struct {
-	sessionURL string
-	token      string
-	accountID  string
-	httpClient *http.Client
+	sessionURL   string
+	token        string
+	accountID    string
+	allowArchive bool
+	httpClient   *http.Client
 
-	mu      sync.RWMutex
-	session *Session
+	mu         sync.RWMutex
+	session    *Session
+	isReadOnly bool
 }
 
 // ClientOptions configures a JMAP Client.
 type ClientOptions struct {
-	SessionURL string
-	Token      string
-	AccountID  string
-	Timeout    time.Duration
-	HTTPClient *http.Client
+	SessionURL   string
+	Token        string
+	AccountID    string
+	AllowArchive bool
+	Timeout      time.Duration
+	HTTPClient   *http.Client
 }
 
 // NewClient constructs a JMAP Client.
@@ -82,10 +87,11 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 
 	return &Client{
-		sessionURL: opts.SessionURL,
-		token:      opts.Token,
-		accountID:  strings.TrimSpace(opts.AccountID),
-		httpClient: httpClient,
+		sessionURL:   opts.SessionURL,
+		token:        opts.Token,
+		accountID:    strings.TrimSpace(opts.AccountID),
+		allowArchive: opts.AllowArchive,
+		httpClient:   httpClient,
 	}, nil
 }
 
@@ -118,14 +124,18 @@ func (c *Client) DiscoverSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 
-	accountID, err := c.resolveAccountID(&sess)
+	accountID, acct, err := c.resolveAccount(&sess)
 	if err != nil {
 		return nil, err
+	}
+	if c.allowArchive && acct.IsReadOnly {
+		return nil, fmt.Errorf("jmap account %q is read-only; archiving requires a read-write Mail JMAP API token", accountID)
 	}
 
 	c.mu.Lock()
 	c.session = &sess
 	c.accountID = accountID
+	c.isReadOnly = acct.IsReadOnly
 	c.mu.Unlock()
 
 	return &sess, nil
@@ -169,22 +179,22 @@ func (c *Client) validateUpstreamURL(label, rawURL string) error {
 	return fmt.Errorf("jmap session %s uses disallowed scheme %q", label, target.Scheme)
 }
 
-func (c *Client) resolveAccountID(sess *Session) (string, error) {
+func (c *Client) resolveAccount(sess *Session) (string, Account, error) {
 	accountID := c.accountID
 	if accountID == "" {
 		accountID = sess.PrimaryAccounts[CapabilityMail]
 	}
 	if accountID == "" {
-		return "", errors.New("jmap session has no primary mail account; set JMAP_ACCOUNT_ID explicitly")
+		return "", Account{}, errors.New("jmap session has no primary mail account; set JMAP_ACCOUNT_ID explicitly")
 	}
 	acct, ok := sess.Accounts[accountID]
 	if !ok {
-		return "", fmt.Errorf("jmap account %q not found in session", accountID)
+		return "", Account{}, fmt.Errorf("jmap account %q not found in session", accountID)
 	}
 	if _, hasMail := acct.AccountCapabilities[CapabilityMail]; !hasMail {
-		return "", fmt.Errorf("jmap account %q does not have mail capability (%s)", accountID, CapabilityMail)
+		return "", Account{}, fmt.Errorf("jmap account %q does not have mail capability (%s)", accountID, CapabilityMail)
 	}
-	return accountID, nil
+	return accountID, acct, nil
 }
 
 // AccountID returns the resolved JMAP mail account ID.
@@ -204,7 +214,91 @@ func (c *Client) Call(ctx context.Context, calls ...Invocation) (*Response, erro
 			return nil, fmt.Errorf("disallowed JMAP method %q (read-only client)", inv.Name)
 		}
 	}
+	return c.execute(ctx, calls...)
+}
 
+// emailSetUpdateArgs is intentionally restricted to AccountID and Update so
+// ArchiveEmail can never serialize JMAP "create" or "destroy" fields.
+type emailSetUpdateArgs struct {
+	AccountID string                    `json:"accountId"`
+	Update    map[string]map[string]any `json:"update"`
+}
+
+// ArchiveEmail executes a narrowly scoped Email/set update that ONLY adds
+// archiveMailboxID and removes removeMailboxIDs in mailboxIds. It never sends
+// create, destroy, or keyword/flag mutations, and fails closed unless
+// ClientOptions.AllowArchive is enabled on a writable account.
+func (c *Client) ArchiveEmail(ctx context.Context, emailID string, removeMailboxIDs []string, archiveMailboxID string) error {
+	if !c.allowArchive {
+		return errors.New("archive operation is disabled on read-only client")
+	}
+	emailID = strings.TrimSpace(emailID)
+	archiveMailboxID = strings.TrimSpace(archiveMailboxID)
+	if emailID == "" {
+		return errors.New("emailId is required")
+	}
+	if archiveMailboxID == "" {
+		return errors.New("archiveMailboxId is required")
+	}
+
+	c.mu.RLock()
+	sess := c.session
+	accountID := c.accountID
+	readOnly := c.isReadOnly
+	c.mu.RUnlock()
+	if sess == nil {
+		return errors.New("jmap session not initialized")
+	}
+	if readOnly {
+		return fmt.Errorf("jmap account %q is read-only; archiving requires a read-write Mail JMAP API token", accountID)
+	}
+
+	patch := make(map[string]any, len(removeMailboxIDs)+1)
+	for _, id := range removeMailboxIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || id == archiveMailboxID {
+			continue
+		}
+		patch["mailboxIds/"+escapeJSONPointerSegment(id)] = nil
+	}
+	patch["mailboxIds/"+escapeJSONPointerSegment(archiveMailboxID)] = true
+
+	resp, err := c.execute(ctx, Invocation{
+		Name: "Email/set",
+		Args: emailSetUpdateArgs{
+			AccountID: accountID,
+			Update: map[string]map[string]any{
+				emailID: patch,
+			},
+		},
+		CallID: "s0",
+	})
+	if err != nil {
+		return err
+	}
+
+	var setResp EmailSetResponse
+	if err := decodeMethodResponse(resp, "s0", "Email/set", &setResp); err != nil {
+		return err
+	}
+	if setErr, failed := setResp.NotUpdated[emailID]; failed {
+		if setErr.Description != "" {
+			return fmt.Errorf("jmap Email/set failed for %q (%s): %s", emailID, setErr.Type, setErr.Description)
+		}
+		return fmt.Errorf("jmap Email/set failed for %q: %s", emailID, setErr.Type)
+	}
+	if _, ok := setResp.Updated[emailID]; !ok {
+		return fmt.Errorf("jmap Email/set did not confirm update for %q", emailID)
+	}
+	return nil
+}
+
+func escapeJSONPointerSegment(s string) string {
+	r := strings.NewReplacer("~", "~0", "/", "~1")
+	return r.Replace(s)
+}
+
+func (c *Client) execute(ctx context.Context, calls ...Invocation) (*Response, error) {
 	c.mu.RLock()
 	sess := c.session
 	c.mu.RUnlock()
